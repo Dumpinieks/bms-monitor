@@ -89,6 +89,15 @@ BleScanner/DeviceFinder → IBleBackend → IBleDevice → IGattService → IGat
   read failure disposes the session and reconnects on the next tick. Once it has found an address it
   **sticks to it** for the process lifetime, so a neighbour's BMS is never picked up while ours is out
   of range. Events fire on a thread-pool thread.
+- **Commands go through the poller.** `BmsPoller.SetSocAsync` queues a command that the loop runs
+  between polls on its own session (the one connection; two exchanges interleaved on one channel
+  would read each other's replies), then reads at once. `IBmsProtocol.SetSocAsync` is a default
+  interface method throwing `NotSupportedException`; only Daly implements it (A5 command 0x21).
+- **The Daly "password" is checked client-side**, as the Daly app does: it is read from the BMS
+  (Modbus `D2 03 00 C9 00 03`, which newer `DL-` modules answer alongside the A5 protocol) and
+  compared; the BMS itself enforces nothing. A mismatch is `BmsPasswordException`; no Modbus answer
+  means there is nothing to check. Modbus is used for that read only — its register map comes from
+  one unverified community project, so never *write* through it.
 - **`RuntimeEstimator`** averages current over a sliding window (default 5 min) so load spikes don't
   make "time left" jump, and falls back to the SOC slope when the BMS reports neither current nor
   capacity.
@@ -166,6 +175,9 @@ so whatever owns the BLE link in the background must be inside the bundle.
   mutated there. Never `await` on the main thread: it has no synchronization context, so the
   continuation would land on a pool thread and touch AppKit from there.
 - Menu actions are one Objective-C target class whose `menuItemClicked:` dispatches on the item's `tag`.
+- Dialogs are `NSAlert runModal` after `activateIgnoringOtherApps:` (an accessory app is never
+  frontmost). One shown from an `ObjC.OnMainThread` block holds up the main queue until dismissed —
+  poller updates queue behind it, which is harmless.
 - `deploy-macos.sh` publishes **self-contained** (launchd gives no `DOTNET_ROOT`), copies
   `BmsMenuBar/Info.plist` into the bundle — `NSBluetoothAlwaysUsageDescription` is mandatory, macOS
   kills an app that touches Bluetooth without it — and **signs ad hoc**, which binds that Info.plist

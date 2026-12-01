@@ -30,12 +30,27 @@ public interface IBmsProtocol
     Guid NotifyUuid { get; }
     Guid WriteUuid { get; }
     Task<BmsStatus> ReadStatusAsync(GattChannel channel, CancellationToken ct);
+
+    /// <summary>
+    /// Sets the state of charge the BMS reports, e.g. to 100 % after a full charge when its
+    /// coulomb counter has drifted. Throws <see cref="BmsPasswordException"/> when
+    /// <paramref name="password"/> does not match the one stored in the BMS, and
+    /// <see cref="NotSupportedException"/> when the protocol cannot do it.
+    /// </summary>
+    Task SetSocAsync(GattChannel channel, double percent, string password, CancellationToken ct) =>
+        throw new NotSupportedException($"Setting the charge level is not supported on {Name} BMSes.");
 }
+
+/// <summary>The password given for a settings change does not match the BMS's.</summary>
+public sealed class BmsPasswordException(string message) : Exception(message);
 
 public static class BmsProtocols
 {
     /// <summary>Creates fresh instances (protocols may keep per-connection state).</summary>
     public static IBmsProtocol[] CreateAll() => [new JbdProtocol(), new DalyProtocol()];
+
+    /// <summary>The settings password BMSes ship with (the Daly app's "Verify PWD").</summary>
+    public const string DefaultPassword = "123456";
 
     public static Guid Uuid16(ushort shortUuid) => new($"0000{shortUuid:x4}-0000-1000-8000-00805f9b34fb");
 }

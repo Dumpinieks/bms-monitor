@@ -6,13 +6,21 @@ namespace BmsMonitor.Protocols;
 /// Daly BMS ("SMART BMS" app by Daly).
 /// Request:  A5 addr cmd 08 [8 bytes] sum   (addr 0x40; some firmwares expect 0x80 over Bluetooth)
 /// Response: A5 01 cmd 08 [8 bytes] sum, sum = low byte of the sum of all preceding bytes
+///
+/// Newer Bluetooth modules ("DL-…") also speak Modbus on the same characteristics:
+/// D2 03 regHi regLo countHi countLo crcLo crcHi, answered by D2 03 byteCount [data] crcLo crcHi
+/// (CRC-16/Modbus). Only used here to read the settings password; readings stay on the A5
+/// protocol, which every Daly board answers.
 /// </summary>
 public sealed class DalyProtocol : IBmsProtocol
 {
     const byte Start = 0xA5, FrameLength = 13;
-    const byte CmdSoc = 0x90, CmdTemperature = 0x92, CmdMosfet = 0x93, CmdStatus = 0x94;
+    const byte CmdSoc = 0x90, CmdTemperature = 0x92, CmdMosfet = 0x93, CmdStatus = 0x94, CmdSetSoc = 0x21;
+    const byte ModbusAddress = 0xD2, ModbusRead = 0x03;
+    const ushort RegisterPassword = 0xC9; // 3 registers, 6 ASCII characters
     static readonly byte[] CandidateAddresses = [0x40, 0x80];
     static readonly TimeSpan ResponseTimeout = TimeSpan.FromSeconds(4);
+    static readonly TimeSpan ModbusTimeout = TimeSpan.FromSeconds(2);
 
     byte? _address;
     // Optional commands that timed out once are not asked again on this connection.
@@ -47,6 +55,37 @@ public sealed class DalyProtocol : IBmsProtocol
         return status;
     }
 
+    /// <summary>
+    /// The Daly app's password is not sent to the BMS: the app reads the code stored in it and
+    /// compares locally, and the BMS takes the write either way. This does the same. A board that
+    /// does not answer the Modbus read (older, A5-only modules) has no code to check against.
+    /// The write itself is A5 command 0x21 - six date/time bytes, left zero, then the SOC in 0.1 %.
+    /// </summary>
+    public async Task SetSocAsync(GattChannel channel, double percent, string password, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(percent, 0);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(percent, 100);
+
+        if (await ReadPasswordAsync(channel, ct) is { Length: > 0 } stored && stored != password)
+            throw new BmsPasswordException("The BMS password is not correct.");
+
+        await RequestSocAsync(channel, ct); // finds the bus address if no read has yet
+        var tenths = (ushort)Math.Round(percent * 10);
+        await channel.SendAsync(BuildRequest(_address!.Value, CmdSetSoc, [0, 0, 0, 0, 0, 0, (byte)(tenths >> 8), (byte)tenths]), ct);
+        // Some firmwares acknowledge with a 0x21 frame and some say nothing; read it back instead.
+        await channel.ReceiveFrameAsync(b => ExtractFrame(b, CmdSetSoc), TimeSpan.FromSeconds(1), ct);
+
+        double reported = 0;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            reported = U16(await RequestSocAsync(channel, ct), 6) / 10.0;
+            if (Math.Abs(reported - percent) <= 1)
+                return;
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        }
+        throw new IOException($"The BMS did not take the new charge level; it still reports {reported:0.#}%.");
+    }
+
     async Task<byte[]> RequestSocAsync(GattChannel channel, CancellationToken ct)
     {
         foreach (var address in _address is { } known ? [known] : CandidateAddresses)
@@ -77,15 +116,29 @@ public sealed class DalyProtocol : IBmsProtocol
         return frame?[4..12];
     }
 
+    /// <summary>The settings password stored in the BMS, or null when it does not speak Modbus.</summary>
+    static async Task<string?> ReadPasswordAsync(GattChannel channel, CancellationToken ct)
+    {
+        byte[] body = [ModbusAddress, ModbusRead, RegisterPassword >> 8, RegisterPassword & 0xFF, 0x00, 0x03];
+        var crc = Crc16(body);
+        await channel.SendAsync([.. body, (byte)crc, (byte)(crc >> 8)], ct);
+        var frame = await channel.ReceiveFrameAsync(ExtractModbusRead, ModbusTimeout, ct);
+        if (frame is null)
+            return null;
+        // ASCII, padded with zeros or spaces.
+        return new string(frame[3..^2].Where(b => b is >= 32 and < 127).Select(b => (char)b).ToArray()).Trim();
+    }
+
     static int U16(byte[] d, int i) => d[i] << 8 | d[i + 1];
 
-    static byte[] BuildRequest(byte address, byte cmd)
+    static byte[] BuildRequest(byte address, byte cmd, ReadOnlySpan<byte> data = default)
     {
         var frame = new byte[FrameLength];
         frame[0] = Start;
         frame[1] = address;
         frame[2] = cmd;
         frame[3] = 0x08;
+        data.CopyTo(frame.AsSpan(4, 8));
         frame[12] = Checksum(frame);
         return frame;
     }
@@ -114,5 +167,43 @@ public sealed class DalyProtocol : IBmsProtocol
             }
             buf.RemoveAt(0);
         }
+    }
+
+    static byte[]? ExtractModbusRead(List<byte> buf)
+    {
+        while (true)
+        {
+            var start = buf.IndexOf(ModbusAddress);
+            if (start < 0) { buf.Clear(); return null; }
+            buf.RemoveRange(0, start);
+            if (buf.Count < 3) return null;
+
+            var total = 3 + buf[2] + 2;
+            if (buf[1] == ModbusRead && buf.Count < total) return null;
+
+            if (buf[1] == ModbusRead)
+            {
+                var frame = buf.GetRange(0, total).ToArray();
+                if (Crc16(frame.AsSpan(0, total - 2)) == (frame[^2] | frame[^1] << 8))
+                {
+                    buf.RemoveRange(0, total);
+                    return frame;
+                }
+            }
+            buf.RemoveAt(0);
+        }
+    }
+
+    /// <summary>CRC-16/Modbus: polynomial 0xA001 (reflected), initial value 0xFFFF; sent low byte first.</summary>
+    static ushort Crc16(ReadOnlySpan<byte> data)
+    {
+        ushort crc = 0xFFFF;
+        foreach (var b in data)
+        {
+            crc ^= b;
+            for (var i = 0; i < 8; i++)
+                crc = (crc & 1) != 0 ? (ushort)(crc >> 1 ^ 0xA001) : (ushort)(crc >> 1);
+        }
+        return crc;
     }
 }

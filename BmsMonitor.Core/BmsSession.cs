@@ -46,6 +46,10 @@ public sealed class BmsSession : IDisposable
 
     public Task<BmsStatus> ReadStatusAsync(CancellationToken ct) => Protocol.ReadStatusAsync(_channel, ct);
 
+    /// <inheritdoc cref="IBmsProtocol.SetSocAsync"/>
+    public Task SetSocAsync(double percent, string password, CancellationToken ct) =>
+        Protocol.SetSocAsync(_channel, percent, password, ct);
+
     public void Dispose()
     {
         _channel.Dispose();

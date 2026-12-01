@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using BmsMonitor.Ble;
 using BmsMonitor.Net;
 using BmsMonitor.Protocols;
@@ -66,6 +67,25 @@ public sealed class BmsPoller(PollerOptions options, Action<string> log)
     /// <summary>Protocol of the live session ("Daly", "JBD"), or null while disconnected.</summary>
     public string? ProtocolName { get; private set; }
 
+    sealed record PendingCommand(Func<BmsSession, CancellationToken, Task> Run, TaskCompletionSource Done);
+
+    // Commands run inside the loop, on its session: the BMS accepts a single connection, and
+    // two exchanges interleaved on one channel would read each other's replies.
+    readonly Channel<PendingCommand> _commands = Channel.CreateUnbounded<PendingCommand>();
+
+    /// <summary>
+    /// Sets the charge level the BMS reports, between polls; a fresh reading follows straight
+    /// after. Fails with <see cref="BmsPasswordException"/> on a wrong password, and with
+    /// <see cref="IOException"/> while the BMS is not connected here (e.g. readings are
+    /// borrowed from a LAN peer).
+    /// </summary>
+    public Task SetSocAsync(double percent, string password, CancellationToken ct = default)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _commands.Writer.TryWrite(new PendingCommand((session, token) => session.SetSocAsync(percent, password, token), done));
+        return done.Task.WaitAsync(ct);
+    }
+
     public async Task RunAsync(CancellationToken ct)
     {
         var o = options;
@@ -130,7 +150,7 @@ public sealed class BmsPoller(PollerOptions options, Action<string> log)
                         lastSuccess = DateTime.Now;
                         offlineNotified = false;
                         Publish(shared);
-                        await Task.Delay(o.Interval, ct);
+                        await WaitAsync(ct);
                         continue;
                     }
 
@@ -142,12 +162,64 @@ public sealed class BmsPoller(PollerOptions options, Action<string> log)
                     }
                 }
 
-                await Task.Delay(o.Interval, ct);
+                await WaitAsync(ct);
             }
         }
         finally
         {
             session?.Dispose();
+            while (_commands.Reader.TryRead(out var abandoned))
+                abandoned.Done.TrySetCanceled(ct);
+        }
+
+        // Sleeps until the next poll, running any command that comes in meanwhile; after one,
+        // it returns at once so the next reading shows its effect.
+        async Task WaitAsync(CancellationToken token)
+        {
+            PendingCommand? command;
+            using (var interval = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                interval.CancelAfter(o.Interval);
+                try
+                {
+                    command = await _commands.Reader.ReadAsync(interval.Token);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    return;
+                }
+            }
+
+            if (session is null)
+            {
+                command.Done.TrySetException(new IOException(o.Peers is null
+                    ? "The BMS is not connected."
+                    : "The BMS is not connected here; readings may be coming from another machine, which holds its connection."));
+                return;
+            }
+            try
+            {
+                await command.Run(session, token).WaitAsync(o.ReadTimeout, token);
+                command.Done.TrySetResult();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                command.Done.TrySetCanceled(token);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                log($"Command failed: {ex.Message}");
+                command.Done.TrySetException(ex);
+                // A refused password or an unsupported command says nothing about the link;
+                // anything else may have left the channel mid-exchange, so start afresh.
+                if (ex is not (BmsPasswordException or NotSupportedException or ArgumentException))
+                {
+                    session.Dispose();
+                    session = null;
+                    ProtocolName = null;
+                }
+            }
         }
 
         async Task<(BmsSession Session, BmsStatus Status, ulong Address)> ConnectWithTimeoutAsync(
@@ -158,7 +230,9 @@ public sealed class BmsPoller(PollerOptions options, Action<string> log)
             {
                 return await connect.WaitAsync(settings.ConnectTimeout, token);
             }
-            catch (TimeoutException)
+            // Only WaitAsync's own timeout: the connect itself also fails with TimeoutException
+            // when the BMS does not answer, and that one is over, not abandoned.
+            catch (TimeoutException) when (!connect.IsFaulted)
             {
                 log($"Connect gave up after {settings.ConnectTimeout.TotalSeconds:0} s; retrying.");
                 // Abandoned, not stopped. Should it still succeed, nothing else would ever

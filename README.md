@@ -87,6 +87,7 @@ dotnet run --project BmsMonitor -- status                                 # one 
 dotnet run --project BmsMonitor -- probe                                  # diagnostics: GATT dump + raw traffic
 dotnet run --project BmsMonitor -- scan                                   # list nearby BLE devices
 dotnet run --project BmsMonitor -- test-notify                            # check Windows notifications work
+dotnet run --project BmsMonitor -- set-soc 100 --password 123456          # tell the BMS it is full (Daly)
 ```
 
 Without `--address`, the BMS is found automatically: devices advertising a BMS-style name
@@ -97,6 +98,12 @@ unrelated gadgets. In `monitor` mode the search repeats on every cycle until the
 Use `--address AA:BB:CC:DD:EE:FF` or `--name <text>` to pin a specific device.
 
 Close the phone app first: most BMS boards accept only one BLE connection at a time.
+
+`set-soc [pct]` resets the charge level the BMS reports (default 100%), for when its count has
+drifted: do it after a full charge. It reads the BMS back to check the value took. Daly boards only;
+`--password` defaults to the factory `123456`. As in the Daly app, the password is checked against
+the code stored in the BMS, which newer (`DL-…`) modules report; older ones have none to check, and
+take the change regardless.
 
 The alert fires once when SOC <= threshold and re-arms after SOC rises to threshold + hysteresis
 (default 5%). `--offline-alert <minutes>` also notifies when the BMS stops responding.
@@ -168,8 +175,12 @@ dotnet run --project BmsMonitor -- monitor -t 25 -i 60
 The menu bar shows the battery as an icon plus `61% 34W 23h45m` (charge, power drawn — `+50W` while
 charging — and time left, `▲` meaning time to full). It turns red at or below the alert threshold
 and grey when the reading is stale. Click it for voltage, current, capacity, cycles, temperatures
-and the BMS address, and for *Search for a Different BMS*, *Reload Settings*, *Open Settings File*
-and *Open Log*.
+and the BMS address, and for *Set Charge to 100%…*, *Search for a Different BMS*, *Reload Settings*,
+*Open Settings File* and *Open Log*.
+
+*Set Charge to 100%…* is `set-soc 100` (see [Usage](#usage)) after a confirmation. It uses the
+`Password` setting (default `123456`); if the BMS has a different one, the app asks for it and
+saves the one that works.
 
 - **The first start asks for Bluetooth access** — click *Allow*. The app is signed ad hoc, so macOS
   may ask again after each `deploy-macos.sh`.

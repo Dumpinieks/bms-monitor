@@ -23,6 +23,7 @@ try
         case "status": await Status(options, cts.Token); break;
         case "monitor": await Monitor(options, cts.Token); break;
         case "peers": await Peers(options, cts.Token); break;
+        case "set-soc": await SetSoc(options, cts.Token); break;
         case "test-notify":
             Notifier.Show("BMS battery low", $"Test notification: battery at {options.Threshold}%");
             Console.WriteLine("Notification sent.");
@@ -157,6 +158,26 @@ static async Task Status(Options o, CancellationToken ct)
     }
 }
 
+static async Task SetSoc(Options o, CancellationToken ct)
+{
+    var (session, status, _) = await BmsConnector.ConnectAsync(o.ToConnectOptions(), o.Address, Log, ct);
+    using (session)
+    {
+        Console.WriteLine($"{session.Protocol.Name} BMS reports {status.SocPercent:0.#}%; setting it to {o.SocPercent:0.#}%...");
+        try
+        {
+            await session.SetSocAsync(o.SocPercent, o.Password, ct);
+        }
+        catch (BmsPasswordException)
+        {
+            throw new IOException(o.PasswordGiven
+                ? "The BMS rejected the password."
+                : $"The BMS rejected the default password ({BmsProtocols.DefaultPassword}); pass yours with --password.");
+        }
+        Console.WriteLine($"Done: {await session.ReadStatusAsync(ct)}");
+    }
+}
+
 static async Task Monitor(Options o, CancellationToken ct)
 {
     Console.WriteLine($"Monitoring every {o.Interval.TotalSeconds:0} s, " +
@@ -279,6 +300,10 @@ sealed class Options
     public int? SharePort { get; private set; }
     /// <summary>Fall back to LAN peers when the BMS cannot be read here.</summary>
     public bool UsePeers { get; private set; }
+    /// <summary>For set-soc.</summary>
+    public double SocPercent { get; private set; } = 100;
+    public string Password { get; private set; } = BmsProtocols.DefaultPassword;
+    public bool PasswordGiven { get; private set; }
 
     public ConnectOptions ToConnectOptions() => new(Address, Name, Protocol, Verbose) { ScanTime = ScanTime };
 
@@ -315,6 +340,12 @@ sealed class Options
                     break;
                 case "--peers": o.UsePeers = true; break;
                 case "--verbose" or "-v": o.Verbose = true; break;
+                case "--password": o.Password = Next(); o.PasswordGiven = true; break;
+                case var value when o.Command == "set-soc" && i == 1 && !value.StartsWith('-'):
+                    o.SocPercent = double.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, out var pct) && pct is >= 0 and <= 100
+                        ? pct
+                        : throw new ArgumentException($"Invalid percentage: {value}");
+                    break;
                 default: throw new ArgumentException($"Unknown option {args[i]}");
             }
         }
@@ -330,6 +361,8 @@ sealed class Options
           status                   Read the BMS once and print it
           monitor                  Poll the BMS and show a desktop notification when SOC drops to the threshold
           peers                    List other instances sharing readings on the local network
+          set-soc [pct]            Tell the BMS the battery is at <pct>% (default 100), e.g. after a
+                                   full charge when its reading has drifted (Daly only)
           test-notify              Show a test notification
 
         Options:
@@ -350,6 +383,7 @@ sealed class Options
               --share [port]       Share readings with other instances on the LAN (default port 17645)
               --peers              When the BMS is unreachable here (its single connection is
                                    taken), fetch readings from an instance running with --share
+              --password <pwd>     BMS settings password for set-soc (default 123456)
           -v, --verbose            Print raw BLE traffic
 
         Example:
